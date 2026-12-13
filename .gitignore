@@ -1,0 +1,16 @@
+output.csv
+code.zip
+chat_transcript.zip
+agent-trace.zip
+log.txt
+agent-trace/
+.env
+code/.env
+__pycache__/
+**/__pycache__/
+.pytest_cache/
+*.pyc
+*.bak*
+code/agent/newones/
+code/cache/
+code/traces/

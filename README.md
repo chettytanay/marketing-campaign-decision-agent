@@ -1,137 +1,102 @@
-# HackerRank Orchestrate - December 2026
+# Marketing Campaign Decision Agent
 
-## Are the Campaigns Working?
+A temporal-aware decision agent for marketing budget allocation, A/B experiment evaluation, and creative selection across 500 campaign scenarios (built for the HackerRank Orchestrate December 2026 challenge). Given a campaign brief, SQLite performance and limit tables, creative media assets, and an `as_of` cutoff timestamp, the agent retrieves strictly pre-cutoff evidence, solves constrained budget allocations deterministically, and outputs verified JSON plans.
 
-Build an agent that tells a marketing agency where to spend its clients’ remaining campaign budgets.
-
-Across 30 client campaigns, decide which ads to fund, where to run them, and how much to spend. Use each client’s goal, the metric they need to protect, and the evidence available at the decision date.
-
-Inspect the copy, image, or video when it could change your recommendation. Use completed A/B comparisons to explain what the evidence supports, or propose a future test when the client needs more evidence.
-
-Read [`problem_statement.md`](./problem_statement.md) for the complete challenge contract.
-
----
-
-## Quick Start
-
-Clone the repository and open it at the root.
-
-```bash
-git clone https://github.com/interviewstreet/hackerrank-orchestrate-december26.git
-cd hackerrank-orchestrate-december26
-```
-
-Start your AI coding tool from the repository root. Follow the per-turn logging format in [`AGENTS.md`](./AGENTS.md).
-
-Build your agent and evaluator in `code/`. Use the Python starter files or another language, and document your setup and run commands in your solution README.
-
-- Read the supplied files in `dataset/` and use the sample requests and worked plans to check your implementation.
-- Generate one campaign plan for each request in `dataset/marketing_requests.csv`. Write the generated file to `output.csv` in the repository root.
-- Run your evaluator on the agent traces for the scored requests and include the results in `code.zip`.
-
-After implementing the Python starter, run it with the command below.
-
-```bash
-python3 code/main.py
-```
-
-The blank template at [`dataset/output.csv`](./dataset/output.csv) shows the required header. Submit the `output.csv` generated at the repository root.
-
----
-
-## Dataset
-
-The supplied performance figures are synthetic. Each request is a separate client decision from the campaign archive. Use `case_id` to find the evidence for that request and `campaign_id` to find the shared brief.
-
-| File or folder | Contents |
-| --- | --- |
-| [`marketing_requests.csv`](./dataset/marketing_requests.csv) | 500 scored requests with decision dates, budgets, and metric rules |
-| [`sample_marketing_requests.csv`](./dataset/sample_marketing_requests.csv) | 37 sample requests |
-| [`sample_output.csv`](./dataset/sample_output.csv) | 37 worked plans matched to the sample requests by `case_id` |
-| [`campaign_briefs/`](./dataset/campaign_briefs/) | Goals, target audiences, success criteria, budgets, and deadlines for 30 campaigns |
-| [`ads.sqlite`](./dataset/ads.sqlite) | Client and competitor ad copy, call-to-action labels, and media paths |
-| [`media/`](./dataset/media/) | Creative assets referenced in the ad catalog |
-| [`case_scopes.sqlite`](./dataset/case_scopes.sqlite) | Markets, audiences, placements, eligibility, and scope caps |
-| [`delivery_report.sqlite`](./dataset/delivery_report.sqlite) | Ads that ran, delivery dates, impressions, engagement, and spend |
-| [`outcome_reports.sqlite`](./dataset/outcome_reports.sqlite) | Funnel counts and qualifying outcomes by reporting date |
-| [`secondary_reports.sqlite`](./dataset/secondary_reports.sqlite) | Secondary metric counts, denominators, and observation windows |
-| [`ad_limits.sqlite`](./dataset/ad_limits.sqlite) | Ad-specific spending and fulfillment limits |
-| [`ab_tests.sqlite`](./dataset/ab_tests.sqlite) | Completed A/B comparisons and the deliveries assigned to each arm |
-| [`video_segment_metrics.sqlite`](./dataset/video_segment_metrics.sqlite) | Playback and CTA engagement by timestamp range for selected videos |
-| [`output.csv`](./dataset/output.csv) | Blank submission template |
-
-See the [problem statement](problem_statement.md#input) for how to use the request fields and reporting cutoff.
-
----
-
-## Output
-
-Write `output.csv` with these columns in this exact order.
+## Architecture & Repository Layout
 
 ```text
-case_id,allocations_json,unallocated_budget_usd,decision_metrics_json,creative_recommendations_json,comparisons_json,evidence_refs_json,rationale
+code/
+├── main.py                      # CLI entry point to run sample or scored pipelines
+├── requirements.txt             # Python dependencies
+├── .env.example                 # Environment configuration template
+├── agent/
+│   ├── config.py                # Env-driven runtime config (models, endpoints, retries, timeouts)
+│   ├── data_layer.py            # SQLite & brief loader enforcing strict <= as_of filtering
+│   ├── tools.py                 # Structured tool definitions exposed to the LLM loop
+│   ├── llm_client.py            # OpenAI-compatible client (supports remote APIs & local vLLM)
+│   ├── reasoning_agent.py       # Multi-turn tool-calling loop + pre-cutoff citation filter
+│   ├── optimizer.py             # Deterministic solver for budget math, scope, and ad_limits
+│   ├── experiments.py           # Evaluates analyzed A/B tests & formats new test proposals
+│   ├── creative.py              # Multimodal image/video inspection with persistent disk cache
+│   ├── verifier.py              # Inline plan auditor & targeted self-repair loop
+│   └── pipeline.py              # Parallel batch runner with checkpoint resumption & trace export
+├── evaluation/
+│   ├── main.py                  # Independent evaluator auditing CSV rows and execution traces
+│   ├── evaluation.md            # Per-case evaluator verdicts (500 scored cases)
+│   └── usage_report.md          # Cumulative API call, token, and cost report
+└── tests/
+    └── test_agent_suite.py      # Unit and integration tests for cutoff, math, and schema rules
 ```
 
-Include exactly 500 data rows, one per scored `case_id`. Each plan gives the recommended ad variants, scopes, and amounts, plus the unallocated budget, supporting metrics and citations, and a brief rationale. Include a creative recommendation or A/B comparison where the request calls for one.
+## How the System Works
 
-Each `_json` column holds a JSON array of objects. Use `[]` for an empty array, `null` for a pending or undefined value, and `0` for a measured zero. Use the [JSON field guide](./dataset/output_json.md) as references.
+### 1. Strict `as_of` Temporal Cutoff Enforcement
+Every database query in `code/agent/data_layer.py` (`ab_tests.sqlite`, `ads.sqlite`, `ad_limits.sqlite`, `case_scopes.sqlite`, `delivery_report.sqlite`) filters records strictly at or before the request's `as_of` timestamp so future metrics or post-cutoff creatives cannot leak into decisions. Before finalizing any plan, `reasoning_agent.py` validates IDs via `get_valid_source_ids(case_id, campaign_id, as_of)` and strips any invalid or post-cutoff IDs from `evidence_refs_json` and `creative_recommendations_json`.
 
----
+### 2. Hybrid LLM Reasoning + Deterministic Budget Optimizer
+* **LLM Tool-Calling Loop (`reasoning_agent.py`):** Queries campaign briefs, delivery metrics, secondary KPIs, ad limits, and A/B test histories to identify eligible channels, markets, audiences, and creative assets.
+* **Deterministic Optimizer (`optimizer.py`):** Computes exact `allocations_json` and `unallocated_budget_usd` values outside the LLM so total spend reconciles to the request budget, respects `ad_limits` caps, and protects secondary metric guardrails (`<=` / `>=` thresholds) without LLM arithmetic drift.
 
-## Evaluation
+### 3. A/B Comparison & Experiment Logic (`experiments.py`)
+* **Completed Tests (`status: "analyzed"`):** Extracts recorded `comparison_id` and arm IDs from `ab_tests.sqlite` (filtered by `as_of`) and reports both primary and secondary metrics per arm to guide reallocation.
+* **New Test Proposals (`status: "proposed"`):** Sets `comparison_id: null` and evaluates `fits_deadline` whenever the campaign brief specifies a target decision date.
 
-Scoring considers whether each plan uses eligible ads and placements, reconciles to the request budget, and supports the client’s objective and secondary limit. It also considers whether the metrics, creative recommendations, comparison findings or test proposals, citations, and rationale follow from the evidence available by `as_of`.
+### 4. Multimodal Creative Inspection & Caching (`creative.py`)
+Inspects image and video assets tied to eligible ads and persists descriptions to `vision_cache.json` so repeated media references across cases do not trigger redundant vision inference calls.
 
-Build and run an evaluator on your agent’s full scored run. Check how the agent retrieved evidence, reasoned about the available results, and reached its final decision. Include the following files in `code.zip`.
+### 5. Inline Plan Verification & Self-Repair (`verifier.py`)
+Each candidate output passes through `verify_plan` before acceptance. The verifier checks CSV/JSON schema structure, budget reconciliation, scope eligibility, secondary KPI thresholds, and `as_of` source validity—feeding specific error messages back into the model for targeted repair when a rule fails.
 
-```text
-evaluation/evaluation.md
-evaluation/usage_report.md
-```
----
+## Execution Setup (Google Colab + vLLM)
 
-## Chat Transcript
+Generating all 500 scored plans without hitting commercial API rate limits or token quotas was executed across two checkpoint-resumed stages:
+1. **Cases 1–245:** Run via an OpenAI-compatible endpoint (`muse-ember-1.1:free`) with incremental JSONL checkpointing (`code/cache/checkpoints_scored.jsonl`).
+2. **Cases 246–500:** Self-hosted **`Qwen2.5-VL-7B-Instruct-AWQ`** on **Google Colab Pro (NVIDIA L4 GPU, 22.5 GB VRAM)** using **vLLM** (`--max-num-seqs 16 --max-model-len 24576 --enable-prefix-caching`) behind a local OpenAI-compatible server (`[http://127.0.0.1:8000/v1](http://127.0.0.1:8000/v1)`), syncing checkpoints, `vision_cache.json`, and `traces/scored/*.json` to Google Drive after every batch.
 
-Keep an append-only `log.txt` beside `AGENTS.md`. Each turn should include `User Prompt`, `Agent Response Summary`, `Actions`, and `Context`. Mark any summaries, omissions, and redactions. Follow the [development transcript format](./AGENTS.md#development-transcript).
+### Key Engineering Fixes Applied During Execution
+* **`tool_choice` Forwarding (`code/agent/llm_client.py`):** Updated `LLMClient.chat_completion` and `_openai_compat_completion` to accept and forward optional `tool_choice` parameters cleanly to vLLM's OpenAI-compatible endpoint.
+* **Context Window & Continuous Batching Tuning:** Raised vLLM `--max-model-len` to `24576` with `--enable-prefix-caching` and `--max-num-seqs 16` so multi-turn cases with long delivery and limit tables completed cleanly without context overflow.
+* **Creative Citation Guard (`code/agent/reasoning_agent.py`):** Added pre-cutoff `get_valid_source_ids` filtering on `creative_recommendations_json` (matching `evidence_refs_json`) to eliminate post-cutoff media ID hallucinations on edge cases (`case_366`, `case_376`, `case_435`).
 
-Export the coding-agent sessions you used to build the solution into `agent-trace.zip`. Put it alongside `log.txt` at the root of `chat_transcript.zip`. Follow the [trace export instructions](./agent_trace_instructions.md).
+## Verified Results (500 Scored Cases)
 
-```text
-chat_transcript.zip
-├── log.txt
-└── agent-trace.zip
-```
+Evaluated via `python code/evaluation/main.py --mode scored`:
 
----
+| Metric | Result |
+| :--- | :--- |
+| **Scored Cases Completed** | `500 / 500` (`0` pipeline failures) |
+| **Official Evaluator Verdicts** | `PASS = 434`, `WARN = 66`, `FAIL = 0` |
+| **Local vLLM Run (`Qwen2.5-VL-7B-Instruct-AWQ`)** | `800` calls · `4,298,575` tokens (`3,941,518` prompt + `357,057` completion) |
+| **Prior API Run (`muse-ember-1.1:free`)** | `1,633` calls · `10,452,944` tokens (`8,426,788` prompt + `2,026,156` completion) |
+| **Cumulative Totals** | `2,433` calls · `14,751,519` tokens (`6,669,336` cached) · `$0.00` API cost |
 
-## Packaging and Submission
+## Setup & Reproduction
 
-| Item | Description |
-| --- | --- |
-| `code.zip` | Runnable agent, evaluator, and tools, plus prompts, dependencies, configuration templates, a solution README, scored agent traces, and both evaluation reports |
-| `output.csv` | Generated campaign plans for the 500 scored requests |
-| `chat_transcript.zip` | Development log and exported coding-agent session traces |
-
-Include setup instructions and commands to reproduce `output.csv` and the evaluator results in your solution README. Explain how your agent uses comparisons, how your evaluator reviews decisions, and any nondeterminism that affects reproducibility.
-
-From the repository root, archive the contents of `code/` so the reports land at `evaluation/evaluation.md` and `evaluation/usage_report.md` inside the ZIP. Follow the [Code ZIP instructions](SUBMISSION.md#code-zip) to exclude local files, and move any earlier `code.zip` aside before packaging.
-
-**macOS and Linux**
-
+### 1. Install Dependencies
 ```bash
-(cd code && zip -r ../code.zip . -x '__pycache__/*' '*/__pycache__/*' '.venv/*' '*/.venv/*' 'node_modules/*' '*/node_modules/*')
+python -m venv .venv
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
+pip install -r code/requirements.txt
 ```
 
-**Windows PowerShell**
-
-```powershell
-Compress-Archive -Path .\code\* -DestinationPath .\code.zip
+### 2. Configure Environment
+Copy `code/.env.example` to `code/.env` and point `OPENAI_BASE_URL` and `LLM_MODEL` to your OpenAI-compatible API or local vLLM server:
+```env
+LLM_PROVIDER=openai
+OPENAI_BASE_URL=http://127.0.0.1:8000/v1
+OPENAI_API_KEY=local-vllm
+LLM_MODEL=campaign-agent
+VISION_MODEL=campaign-agent
+FAST_MODEL=campaign-agent
 ```
 
-### Submit with Orchestrate MCP
+### 3. Generate `output.csv` & Run Evaluator
+From the repository root (with `dataset/` present):
+```bash
+python code/main.py --dataset scored --workers 12 --resume
+python code/evaluation/main.py --mode scored
+```
 
-1. Open the [December challenge](https://www.hackerrank.com/contests/hackerrank-orchestrate-december26/challenges/are-the-campaigns-working), click **Setup MCP**, and follow the instructions for your coding assistant. If prompted, sign in with the HackerRank account you registered with and authorize the connection.
-2. Open this repository in your assistant. When your solution is ready, ask **“Help me prepare my December Orchestrate submission.”** Your assistant can check the live requirements and help prepare `code.zip`, `output.csv`, and `chat_transcript.zip` using [SUBMISSION.md](SUBMISSION.md).
-3. Review the files, then ask **“Upload my prepared files and ask me before final submission.”** Check the file list and any warnings before confirming. After final submission, complete the AI interview before its deadline.
-
-You can also upload directly on the challenge page. See [Step 3 · Submit your work](https://help.hackerrank.com/articles/3728112689-hackerrank-orchestrate?lang=en#step-3-submit-your-work) for both options.
+## Evaluator Audit & Nondeterminism Notes
+* **How the Evaluator Audits Decisions (`code/evaluation/main.py`):** Verifies the exact 8-column CSV schema and 500-row request ordering, confirms all cited `source_id`s exist at or before `as_of`, checks budget reconciliation (`sum(allocations) + unallocated_budget_usd == budget_usd`), validates channel/market/audience eligibility and `ad_limits`, verifies secondary metric thresholds, and cross-checks trace tool calls against final claims.
+* **Reproducibility & Nondeterminism:** While `optimizer.py` and `verifier.py` are deterministic, LLM tool-call ordering and natural-language rationales can vary slightly across runs depending on inference temperature, vLLM continuous batching order, and model quantization. Checkpoints in `code/cache/checkpoints_scored.jsonl` and trace files in `code/traces/scored/` preserve the exact run that produced `output.csv`.
